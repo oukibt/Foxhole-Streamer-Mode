@@ -1,0 +1,13 @@
+LIBRARY XINPUT1_3
+EXPORTS
+    XInputGetState                  = Proxy_XInputGetState                  @2
+    XInputSetState                  = Proxy_XInputSetState                  @3
+    XInputGetCapabilities           = Proxy_XInputGetCapabilities           @4
+    XInputEnable                    = Proxy_XInputEnable                    @5
+    XInputGetDSoundAudioDeviceGuids = Proxy_XInputGetDSoundAudioDeviceGuids @6
+    XInputGetBatteryInformation     = Proxy_XInputGetBatteryInformation     @7
+    XInputGetKeystroke              = Proxy_XInputGetKeystroke              @8
+    Proxy_XInputGetStateEx                                                  @100 NONAME
+    Proxy_XInputWaitForGuideButton                                          @101 NONAME
+    Proxy_XInputCancelGuideButtonWait                                       @102 NONAME
+    Proxy_XInputPowerOffController                                          @103 NONAME

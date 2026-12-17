@@ -1,5 +1,4 @@
 #include "hook.h"
-#include <vector>
 #include <stdlib.h>
 #include <string.h>
 
@@ -240,7 +239,9 @@ namespace HookEngine
         size_t patchLen;
     };
 
-    static std::vector<InstalledHook> g_Hooks;
+    static constexpr size_t kMaxHooks = 32;
+    static InstalledHook g_Hooks[kMaxHooks] = {};
+    static size_t g_HookCount = 0;
     static uint8_t *g_TrampolinePage = nullptr;
     static size_t g_TrampolineUsed = 0;
     static constexpr size_t kTrampolinePageSize = 0x10000;
@@ -317,8 +318,11 @@ namespace HookEngine
         auto *nt = reinterpret_cast<PIMAGE_NT_HEADERS>(reinterpret_cast<uintptr_t>(module) + dos->e_lfanew);
         if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
 
-        std::vector<int> pat;
-        for (const char *p = pattern; *p;)
+        static constexpr size_t kMaxPatternBytes = 256;
+        int patData[kMaxPatternBytes];
+        size_t patLen = 0;
+
+        for (const char *p = pattern; *p && patLen < kMaxPatternBytes;)
         {
             while (*p == ' ' || *p == '\t')
             {
@@ -327,7 +331,7 @@ namespace HookEngine
             if (!*p) break;
             if (*p == '?')
             {
-                pat.push_back(-1);
+                patData[patLen++] = -1;
                 ++p;
                 if (*p == '?') ++p;
             }
@@ -336,15 +340,13 @@ namespace HookEngine
                 char *end = nullptr;
                 long val = strtol(p, &end, 16);
                 if (end == p) break;
-                pat.push_back(static_cast<int>(val & 0xFF));
+                patData[patLen++] = static_cast<int>(val & 0xFF);
                 p = end;
             }
         }
 
-        if (pat.empty()) return 0;
+        if (patLen == 0) return 0;
 
-        const size_t patLen = pat.size();
-        const int *patData = pat.data();
         auto *sec = IMAGE_FIRST_SECTION(nt);
 
         for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s, ++sec)
@@ -383,7 +385,7 @@ namespace HookEngine
 
     bool InstallHook(void *targetPtr, void *detourPtr, void **outOriginal)
     {
-        if (!targetPtr || !detourPtr || !outOriginal) return false;
+        if (!targetPtr || !detourPtr || !outOriginal || g_HookCount >= kMaxHooks) return false;
 
         uint8_t *target = static_cast<uint8_t *>(targetPtr);
         if (!g_TrampolinePage)
@@ -492,24 +494,24 @@ namespace HookEngine
         FlushInstructionCache(GetCurrentProcess(), target, copiedSrc);
 
         *outOriginal = trampCode;
-        g_Hooks.push_back(rec);
+        g_Hooks[g_HookCount++] = rec;
         return true;
     }
 
     void RemoveAllHooks()
     {
-        for (auto it = g_Hooks.rbegin(); it != g_Hooks.rend(); ++it)
+        while (g_HookCount > 0)
         {
+            const InstalledHook &h = g_Hooks[--g_HookCount];
             DWORD oldProt = 0;
-            if (VirtualProtect(it->target, it->patchLen, PAGE_EXECUTE_READWRITE, &oldProt))
+            if (VirtualProtect(h.target, h.patchLen, PAGE_EXECUTE_READWRITE, &oldProt))
             {
-                memcpy(it->target, it->origBytes, it->patchLen);
+                memcpy(h.target, h.origBytes, h.patchLen);
                 DWORD dummy = 0;
-                VirtualProtect(it->target, it->patchLen, oldProt, &dummy);
-                FlushInstructionCache(GetCurrentProcess(), it->target, it->patchLen);
+                VirtualProtect(h.target, h.patchLen, oldProt, &dummy);
+                FlushInstructionCache(GetCurrentProcess(), h.target, h.patchLen);
             }
         }
-        g_Hooks.clear();
     }
 
 } // namespace HookEngine

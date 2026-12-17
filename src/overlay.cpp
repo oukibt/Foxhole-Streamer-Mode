@@ -3,7 +3,6 @@
 #include <d3dcompiler.h>
 #include <dwmapi.h>
 #include <wrl/client.h>
-#include <mutex>
 #include <atomic>
 #include <string.h>
 
@@ -36,13 +35,26 @@ void SetLogCallback(void (*logFn)(const char *fmt, ...))
 using FnDCompositionCreateDevice = HRESULT(WINAPI *)(IDXGIDevice *, REFIID, void **);
 using FnD3DCompile = HRESULT(WINAPI *)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
 
+struct ScopedSRWLock
+{
+    SRWLOCK &Lock;
+    explicit ScopedSRWLock(SRWLOCK &l) : Lock(l)
+    {
+        AcquireSRWLockExclusive(&Lock);
+    }
+    ~ScopedSRWLock()
+    {
+        ReleaseSRWLockExclusive(&Lock);
+    }
+};
+
 // Clean 3D / base scene texture state
-static std::mutex g_SceneMutex;
+static SRWLOCK g_SceneMutex = SRWLOCK_INIT;
 static ComPtr<ID3D11Resource> g_Scene3DRes;
 static ComPtr<ID3D11ShaderResourceView> g_Scene3DSRV;
 
 // Pre-Slate GPU copy buffer (used when UE4 renders directly to BackBuffer)
-static std::mutex g_PreSlateMutex;
+static SRWLOCK g_PreSlateMutex = SRWLOCK_INIT;
 static ComPtr<ID3D11Texture2D> g_PreSlateTex;
 static ComPtr<ID3D11ShaderResourceView> g_PreSlateSRV;
 static uint32_t g_PreSlateW = 0;
@@ -292,7 +304,7 @@ static void SetWindowVisibleSync(bool visible)
     {
         ResetEvent(g_ReadyEvent);
         SetEvent(g_WakeEvent);
-        WaitForSingleObject(g_ReadyEvent, 15);
+        WaitForSingleObject(g_ReadyEvent, 50);
     }
 }
 
@@ -305,7 +317,7 @@ static void ReleaseD3DResources()
     if (g_DCompDevice) g_DCompDevice->Commit();
 
     {
-        std::lock_guard<std::mutex> lock(g_PreSlateMutex);
+        ScopedSRWLock lock(g_PreSlateMutex);
         g_PreSlateSRV.Reset();
         g_PreSlateTex.Reset();
         g_PreSlateW = g_PreSlateH = 0;
@@ -544,7 +556,7 @@ static void BlitTexture(ID3D11DeviceContext *ctx, ID3D11RenderTargetView *dstRTV
 void UpdateScene3DSRV(ID3D11Resource *sceneResource, ID3D11ShaderResourceView *sceneSRV, uint32_t width, uint32_t height)
 {
     if (!sceneResource || !sceneSRV || width < 320 || height < 200) return;
-    std::lock_guard<std::mutex> lock(g_SceneMutex);
+    ScopedSRWLock lock(g_SceneMutex);
     g_Scene3DRes = sceneResource;
     g_Scene3DSRV = sceneSRV;
 }
@@ -568,7 +580,7 @@ void CapturePreSlateBackBuffer(ID3D11Texture2D *colorTargetTex)
     ComPtr<ID3D11ShaderResourceView> dstSRV;
 
     {
-        std::lock_guard<std::mutex> lock(g_PreSlateMutex);
+        ScopedSRWLock lock(g_PreSlateMutex);
         if (!g_PreSlateTex || !g_PreSlateSRV ||
             g_PreSlateW != srcDesc.Width || g_PreSlateH != srcDesc.Height || g_PreSlateFmt != srcDesc.Format)
         {
@@ -621,13 +633,13 @@ void CapturePreSlateBackBuffer(ID3D11Texture2D *colorTargetTex)
 void OnBeforeResize()
 {
     {
-        std::lock_guard<std::mutex> lock(g_SceneMutex);
+        ScopedSRWLock lock(g_SceneMutex);
         g_Scene3DSRV.Reset();
         g_Scene3DRes.Reset();
     }
 
     {
-        std::lock_guard<std::mutex> lock(g_PreSlateMutex);
+        ScopedSRWLock lock(g_PreSlateMutex);
         g_PreSlateSRV.Reset();
         g_PreSlateTex.Reset();
         g_PreSlateW = g_PreSlateH = 0;
@@ -688,7 +700,7 @@ void OnBeforePresent(
     ComPtr<ID3D11Resource> sceneRes;
     ComPtr<ID3D11ShaderResourceView> sceneSRV;
     {
-        std::lock_guard<std::mutex> lock(g_SceneMutex);
+        ScopedSRWLock lock(g_SceneMutex);
         sceneRes = g_Scene3DRes;
         sceneSRV = g_Scene3DSRV;
     }
@@ -778,12 +790,6 @@ void OnBeforePresent(
         }
     }
 
-    if (!g_OverlayActive)
-    {
-        g_DCompTarget->SetRoot(g_DCompVisual.Get());
-        g_DCompDevice->Commit();
-    }
-
     ComPtr<ID3D11Texture2D> ovBuf;
     ComPtr<ID3D11RenderTargetView> ovRTV;
     if (FAILED(g_OverlaySwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), &ovBuf)) ||
@@ -795,13 +801,16 @@ void OnBeforePresent(
     BlitTexture(context, ovRTV.Get(), bbSRV.Get(), w, h);
     if (FAILED(g_OverlaySwapChain->Present(0, 0))) return;
 
+    if (!g_OverlayActive)
+    {
+        g_DCompTarget->SetRoot(g_DCompVisual.Get());
+        g_DCompDevice->Commit();
+    }
+
     SetWindowVisibleSync(true);
     g_OverlayActive = true;
 
-    if (g_IsVisible.load(std::memory_order_acquire) || IsIconic(gameHwnd))
-    {
-        BlitTexture(context, bbRTV.Get(), sceneSRV.Get(), w, h);
-    }
+    BlitTexture(context, bbRTV.Get(), sceneSRV.Get(), w, h);
 }
 
 void Shutdown()
@@ -828,7 +837,7 @@ void Shutdown()
     }
     
     {
-        std::lock_guard<std::mutex> lock(g_SceneMutex);
+        ScopedSRWLock lock(g_SceneMutex);
         g_Scene3DSRV.Reset();
         g_Scene3DRes.Reset();
     }

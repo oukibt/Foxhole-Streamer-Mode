@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <atomic>
-#include <mutex>
 
 #include "hook.h"
 #include "overlay.h"
@@ -26,16 +25,29 @@ struct ModConfig
     bool CtrlMRevealsOpenHiddenMap = true;
 };
 
+struct ScopedSRWLock
+{
+    SRWLOCK &Lock;
+    explicit ScopedSRWLock(SRWLOCK &l) : Lock(l)
+    {
+        AcquireSRWLockExclusive(&Lock);
+    }
+    ~ScopedSRWLock()
+    {
+        ReleaseSRWLockExclusive(&Lock);
+    }
+};
+
 static ModConfig g_Config;
 static HMODULE g_SelfModule = nullptr;
 static HANDLE g_ConsoleOut = INVALID_HANDLE_VALUE;
-static std::mutex g_LogMutex;
+static SRWLOCK g_LogMutex = SRWLOCK_INIT;
 
 static void LogMsg(const char *fmt, ...)
 {
     if (g_ConsoleOut == INVALID_HANDLE_VALUE) return;
 
-    std::lock_guard<std::mutex> lock(g_LogMutex);
+    ScopedSRWLock lock(g_LogMutex);
     char buf[1024];
     va_list args;
     va_start(args, fmt);
@@ -127,9 +139,11 @@ static constexpr uint8_t kModBit_Ctrl = 1 << 0;
 static constexpr uint8_t kModBit_Shift = 1 << 1;
 static constexpr uint8_t kModBit_Alt = 1 << 2;
 static constexpr uint64_t kModifierBufferMs = 90;
+static constexpr uint32_t kCloseTailFrameCount = 6;
 
 static std::atomic<bool> g_IsMapOpen{false};
 static std::atomic<bool> g_HideFromStream{true};
+static std::atomic<uint32_t> g_CloseTailFrames{0};
 static std::atomic<uint64_t> g_LastLocalTickMs{0};
 static std::atomic<HWND> g_GameHwnd{nullptr};
 static std::atomic<uint32_t> g_MainVpW{0};
@@ -309,9 +323,17 @@ static void SyncMapScreenState(void *simPC)
     {
         const bool showOnStream = ConsumeShowModifierIfActive();
         g_HideFromStream.store(!showOnStream, std::memory_order_release);
+        if (showOnStream)
+        {
+            g_CloseTailFrames.store(0, std::memory_order_release);
+        }
     }
-    else if (!nowOpen)
+    else if (prevOpen && !nowOpen)
     {
+        if (g_HideFromStream.load(std::memory_order_acquire))
+        {
+            g_CloseTailFrames.store(kCloseTailFrameCount, std::memory_order_release);
+        }
         g_HideFromStream.store(true, std::memory_order_release);
     }
 }
@@ -329,25 +351,14 @@ static void __fastcall Hook_ToggleMap(void *simPC, uint8_t mode)
         g_Config.CtrlMRevealsOpenHiddenMap && ConsumeShowModifierIfActive())
     {
         g_HideFromStream.store(false, std::memory_order_release);
+        g_CloseTailFrames.store(0, std::memory_order_release);
         g_LastLocalTickMs.store(GetTickCount64(), std::memory_order_release);
         return;
     }
 
     Orig_ToggleMap(simPC, mode);
     g_LastLocalTickMs.store(GetTickCount64(), std::memory_order_release);
-
-    const bool nowOpen = (ReadSimScreen(simPC) == kESimScreen_Map);
-    if (!wasOpen && nowOpen)
-    {
-        const bool showOnStream = ConsumeShowModifierIfActive();
-        g_HideFromStream.store(!showOnStream, std::memory_order_release);
-        g_IsMapOpen.store(true, std::memory_order_release);
-    }
-    else if (!nowOpen)
-    {
-        g_IsMapOpen.store(false, std::memory_order_release);
-        g_HideFromStream.store(true, std::memory_order_release);
-    }
+    SyncMapScreenState(simPC);
 }
 
 static void __fastcall Hook_PlayerTick(void *simPC, float deltaTime)
@@ -617,7 +628,8 @@ static void __fastcall Hook_DrawElements(
                 {
                     const uint64_t lastTick = g_LastLocalTickMs.load(std::memory_order_acquire);
                     const bool inWorld = (lastTick != 0 && (GetTickCount64() - lastTick) < 2500);
-                    const bool mapHidden = g_IsMapOpen.load(std::memory_order_acquire) && g_HideFromStream.load(std::memory_order_acquire);
+                    const bool mapHidden = (g_IsMapOpen.load(std::memory_order_acquire) && g_HideFromStream.load(std::memory_order_acquire)) ||
+                                           (g_CloseTailFrames.load(std::memory_order_acquire) > 0);
                     if (inWorld && (mapHidden || !g_PrimedDirectCopy.load(std::memory_order_acquire)))
                     {
                         if (EnqueuePreSlateCopy(rhiCmdList, g_TargetCache.D3DTex))
@@ -639,7 +651,7 @@ static void __fastcall Hook_DrawElements(
 #define EDS_RAWMODE 0x00000002
 #endif
 
-static std::mutex g_DisplayMutex;
+static SRWLOCK g_DisplayMutex = SRWLOCK_INIT;
 static bool g_CustomDisplayModeActive = false;
 static wchar_t g_CustomDisplayDevice[32] = {};
 static uint32_t g_OrigDesktopW = 0;
@@ -652,7 +664,7 @@ static RECT g_PromotedMonRect = {};
 
 static void RestoreCustomDisplayMode(HWND hwnd = nullptr)
 {
-    std::lock_guard<std::mutex> lock(g_DisplayMutex);
+    ScopedSRWLock lock(g_DisplayMutex);
     if (!g_CustomDisplayModeActive) return;
     if (hwnd && IsWindow(hwnd) && GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) return;
 
@@ -721,7 +733,7 @@ static bool PromoteFullscreenToBorderless(HWND hwnd, uint32_t sizeX, uint32_t si
     curDm.dmSize = sizeof(curDm);
     if (!EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &curDm)) return false;
 
-    std::lock_guard<std::mutex> lock(g_DisplayMutex);
+    ScopedSRWLock lock(g_DisplayMutex);
 
     if (!g_CustomDisplayModeActive)
     {
@@ -988,7 +1000,16 @@ static bool __fastcall Hook_PresentChecked(void *viewport, int32_t syncInterval)
 
             const uint64_t lastTick = g_LastLocalTickMs.load(std::memory_order_acquire);
             const bool inWorld = (lastTick != 0 && (GetTickCount64() - lastTick) < 2500);
-            const bool shouldHide = !isFS && inWorld && g_IsMapOpen.load(std::memory_order_acquire) && g_HideFromStream.load(std::memory_order_acquire);
+            bool activeHide = g_IsMapOpen.load(std::memory_order_acquire) && g_HideFromStream.load(std::memory_order_acquire);
+            if (!activeHide)
+            {
+                uint32_t tail = g_CloseTailFrames.load(std::memory_order_acquire);
+                while (tail > 0 && !g_CloseTailFrames.compare_exchange_weak(tail, tail - 1, std::memory_order_acq_rel))
+                {
+                }
+                if (tail > 0) activeHide = true;
+            }
+            const bool shouldHide = !isFS && inWorld && activeHide;
 
             StreamerOverlay::OnBeforePresent(hwnd, dev.Get(), ctx.Get(), sc, w, h, shouldHide);
         }
