@@ -28,3 +28,6 @@ A lightweight native mod for **Foxhole** that hides tactical map intel from capt
 
 Fun fact:
 - Even image above has been edited in photoshop, as it is impossible to take a screenshot where in-game information (intel) is visible while remaining hidden in OBS. This is just an example of how it will look on your monitor.
+
+
+[Dll Loader Github](https://github.com/oukibt/Foxhole-Dll-Mod-Loader/)
